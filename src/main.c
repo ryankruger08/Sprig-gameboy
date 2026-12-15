@@ -1,16 +1,10 @@
 // ---------------------------------------------------------------------------
-// Peanut-GB settings
+// Walnut-CGB settings
 // ---------------------------------------------------------------------------
 #define ENABLE_LCD    1
 #define ENABLE_SOUND  1
 #define ENABLE_SDCARD 1
-#define PEANUT_GB_HIGH_LCD_ACCURACY 0
-#define PEANUT_GB_USE_BIOS 0
-#define USE_DMA 1
-
-#define VSYNC_REDUCTION_FACTOR 16u
-#define SCREEN_REFRESH_CYCLES_REDUCED (SCREEN_REFRESH_CYCLES / VSYNC_REDUCTION_FACTOR)
-#define DMG_CLOCK_FREQ_REDUCED        (DMG_CLOCK_FREQ / VSYNC_REDUCTION_FACTOR)
+#define WALNUT_GB_HIGH_LCD_ACCURACY 0
 
 // ---------------------------------------------------------------------------
 // C headers
@@ -43,7 +37,7 @@
 // ---------------------------------------------------------------------------
 #include "hedley.h"
 #include "minigb_apu.h"
-#include "peanut_gb.h"
+#include "walnut_cgb.h"
 #include "ST7735_TFT.h"   // Sprig screen driver
 #include "sdcard.h"
 #include "i2s.h"
@@ -65,6 +59,7 @@
 
 // SD card CS — shares SPI0 bus with LCD (LCD CS = GP20, defined in ST7735_TFT.h)
 #define GPIO_SD_CS  21
+#define FLASH_ROM_SLOT_SIZE (1024u * 1024u)
 
 // LCD dimensions
 #define LCD_WIDTH  160
@@ -105,24 +100,6 @@ static inline void st7735_set_row_window(uint8_t row)
 	// CS stays low; caller writes pixels then pulls CS high
 }
 
-/**
- * Push LCD_WIDTH RGB565 pixels (big-endian) then deassert CS.
- * ST7735 expects MSB first; RP2040 stores uint16_t little-endian,
- * so we swap bytes manually.
- */
-static inline void st7735_write_line(const uint16_t *pixels, uint16_t count)
-{
-	static uint8_t linebuf[LCD_WIDTH * 2];
-
-	for (uint16_t i = 0; i < count; i++) {
-		linebuf[i * 2 + 0] = (uint8_t)(pixels[i] >> 8);
-		linebuf[i * 2 + 1] = (uint8_t)(pixels[i] & 0xFF);
-	}
-
-	spi_write_blocking(SPI_TFT_PORT, linebuf, count * 2);
-	tft_cs_high();
-}
-
 /** Fill the entire LCD with one colour. */
 static void sprig_lcd_clear(uint16_t colour)
 {
@@ -136,6 +113,10 @@ static void sprig_lcd_clear(uint16_t colour)
 static void lcd_fill_rect(uint8_t x0, uint8_t y0,
 						  uint8_t w,  uint8_t h, uint16_t colour)
 {
+	if (w == 0 || h == 0 || x0 >= LCD_WIDTH || y0 >= LCD_HEIGHT ||
+		(uint16_t)x0 + w > LCD_WIDTH || (uint16_t)y0 + h > LCD_HEIGHT)
+		return;
+
 	tft_cs_low();
 	spi_command(ST7735_CASET);
 	spi_data(0x00, x0, 0x00, (uint8_t)(x0 + w - 1));
@@ -143,12 +124,15 @@ static void lcd_fill_rect(uint8_t x0, uint8_t y0,
 	spi_data(0x00, y0, 0x00, (uint8_t)(y0 + h - 1));
 	spi_command(ST7735_RAMWR);
 	tft_dc_high();
+	static uint8_t rowbuf[LCD_WIDTH * 2];
 	uint8_t hi = (uint8_t)(colour >> 8);
 	uint8_t lo = (uint8_t)(colour & 0xFF);
-	for (uint32_t i = 0; i < (uint32_t)w * h; i++) {
-		spi_write_blocking(SPI_TFT_PORT, &hi, 1);
-		spi_write_blocking(SPI_TFT_PORT, &lo, 1);
+	for (uint16_t i = 0; i < w; i++) {
+		rowbuf[i * 2] = hi;
+		rowbuf[i * 2 + 1] = lo;
 	}
+	for (uint16_t row = 0; row < h; row++)
+		spi_write_blocking(SPI_TFT_PORT, rowbuf, w * 2);
 	tft_cs_high();
 }
 
@@ -164,8 +148,10 @@ uint16_t *stream;
 // ---------------------------------------------------------------------------
 #define FLASH_TARGET_OFFSET (1024 * 1024)
 const uint8_t *rom = (const uint8_t *)(XIP_BASE + FLASH_TARGET_OFFSET);
-static unsigned char rom_bank0[65536];
-static uint8_t       ram[32768];
+static unsigned char rom_bank0[ROM_BANK_SIZE];
+static uint8_t       ram[0x20000];
+static uint32_t      rom_size;
+static bool          rom_load_incomplete;
 
 // ---------------------------------------------------------------------------
 // Shared state
@@ -203,6 +189,8 @@ union core_cmd {
 };
 
 static uint8_t pixels_buffer[LCD_WIDTH];
+static uint16_t cgb_pixels_buffer[LCD_WIDTH];
+static bool cgb_pixels_ready;
 
 static uint16_t menu_glyph_bits(char c)
 {
@@ -255,23 +243,40 @@ static uint16_t menu_glyph_bits(char c)
 #undef GLYPH
 }
 
-static void lcd_draw_char3x5(uint8_t x, uint8_t y, char c, uint16_t colour)
+static void lcd_draw_char3x5(uint8_t x, uint8_t y, char c,
+							 uint16_t foreground, uint16_t background)
 {
 	const uint16_t glyph = menu_glyph_bits(c);
+	uint8_t pixels[3 * 5 * 2];
 	for (uint8_t row = 0; row < 5; row++) {
 		for (uint8_t col = 0; col < 3; col++) {
 			const uint8_t bit_index = (uint8_t)(14 - ((row * 3) + col));
-			if ((glyph >> bit_index) & 1u)
-				lcd_fill_rect((uint8_t)(x + col), (uint8_t)(y + row), 1, 1, colour);
+			const uint16_t colour = ((glyph >> bit_index) & 1u) ?
+				foreground : background;
+			const uint8_t offset = (uint8_t)((row * 3 + col) * 2);
+			pixels[offset] = (uint8_t)(colour >> 8);
+			pixels[offset + 1] = (uint8_t)colour;
 		}
 	}
+
+	tft_cs_low();
+	spi_command(ST7735_CASET);
+	spi_data(0x00, x, 0x00, (uint8_t)(x + 2));
+	spi_command(ST7735_RASET);
+	spi_data(0x00, y, 0x00, (uint8_t)(y + 4));
+	spi_command(ST7735_RAMWR);
+	tft_dc_high();
+	spi_write_blocking(SPI_TFT_PORT, pixels, sizeof(pixels));
+	tft_cs_high();
 }
 
-static void lcd_draw_text3x5(uint8_t x, uint8_t y, const char *text, uint16_t colour)
+static void lcd_draw_text3x5(uint8_t x, uint8_t y, const char *text,
+							 uint16_t foreground, uint16_t background)
 {
 	uint8_t i = 0;
 	while (text[i] && i < MENU_MAX_CHARS) {
-		lcd_draw_char3x5((uint8_t)(x + (i * MENU_CHAR_WIDTH)), y, text[i], colour);
+		lcd_draw_char3x5((uint8_t)(x + (i * MENU_CHAR_WIDTH)), y, text[i],
+						 foreground, background);
 		i++;
 	}
 }
@@ -283,7 +288,51 @@ static void draw_selector_row(uint8_t row, const char *name, bool selected)
 	const uint16_t fg = selected ? ST7735_WHITE : ST7735_BLACK;
 
 	lcd_fill_rect(0, y, LCD_WIDTH, MENU_ROW_HEIGHT - 1, bg);
-	lcd_draw_text3x5(MENU_TEXT_X, (uint8_t)(y + MENU_TEXT_Y_OFFSET), name, fg);
+	lcd_draw_text3x5(MENU_TEXT_X, (uint8_t)(y + MENU_TEXT_Y_OFFSET), name,
+					 fg, bg);
+}
+
+static void controller_test_menu(void)
+{
+	static const struct {
+		uint gpio;
+		const char *label;
+	} buttons[] = {
+		{ GPIO_W, "W UP" }, { GPIO_S, "S DOWN" },
+		{ GPIO_A_BTN, "A LEFT" }, { GPIO_D, "D RIGHT" },
+		{ GPIO_I, "I START" }, { GPIO_J, "J SELECT" },
+		{ GPIO_K, "K B" }, { GPIO_L, "L A" },
+	};
+	bool previous[sizeof(buttons) / sizeof(buttons[0])];
+	const size_t button_count = sizeof(buttons) / sizeof(buttons[0]);
+
+	sprig_lcd_clear(ST7735_WHITE);
+	draw_selector_row(0, "CONTROLLER TEST", true);
+	for (size_t i = 0; i < button_count; i++) {
+		previous[i] = true;
+		draw_selector_row((uint8_t)(i + 1), buttons[i].label, false);
+	}
+	draw_selector_row(9, "START+SELECT EXIT", false);
+
+	while (true) {
+		bool start = gpio_get(GPIO_I);
+		bool select = gpio_get(GPIO_J);
+		if (!start && !select)
+			break;
+
+		for (size_t i = 0; i < button_count; i++) {
+			bool released = gpio_get(buttons[i].gpio);
+			if (released != previous[i]) {
+				draw_selector_row((uint8_t)(i + 1), buttons[i].label,
+								  !released);
+				previous[i] = released;
+			}
+		}
+		sleep_ms(20);
+	}
+
+	while (!gpio_get(GPIO_I) || !gpio_get(GPIO_J))
+		sleep_ms(10);
 }
 
 static void init_lcd_scale_lut(void)
@@ -312,23 +361,91 @@ static void init_lcd_scale_lut(void)
 // ---------------------------------------------------------------------------
 // GB callbacks
 // ---------------------------------------------------------------------------
+static bool rom_size_from_code(uint8_t code, uint32_t *size)
+{
+	if (code > 5)
+		return false;
+
+	*size = 0x8000u << code;
+	return *size <= FLASH_ROM_SLOT_SIZE;
+}
+
+static bool rom_header_checksum_valid(const uint8_t *header)
+{
+	uint8_t checksum = 0;
+	for (uint16_t i = 0x134; i <= 0x14C; i++)
+		checksum = (uint8_t)(checksum - header[i] - 1);
+	return checksum == header[ROM_HEADER_CHECKSUM_LOC];
+}
+
 uint8_t gb_rom_read(struct gb_s *gb, const uint_fast32_t addr)
 {
 	(void)gb;
+	if (addr >= rom_size)
+		return 0xFF;
 	if (addr < sizeof(rom_bank0))
 		return rom_bank0[addr];
 	return rom[addr];
 }
 
+uint16_t gb_rom_read16(struct gb_s *gb, const uint_fast32_t addr)
+{
+	(void)gb;
+	if (rom_size < sizeof(uint16_t) ||
+		addr > rom_size - sizeof(uint16_t))
+		return UINT16_MAX;
+
+	if (addr <= sizeof(rom_bank0) - sizeof(uint16_t)) {
+		const uint8_t *src = rom_bank0 + addr;
+		if (((uintptr_t)src & 1u) == 0)
+			return *(const uint16_t *)src;
+		return (uint16_t)src[0] | ((uint16_t)src[1] << 8);
+	}
+
+	const uint8_t *src = rom + addr;
+	if (((uintptr_t)src & 1u) == 0)
+		return *(const uint16_t *)src;
+	return (uint16_t)src[0] | ((uint16_t)src[1] << 8);
+}
+
+uint32_t gb_rom_read32(struct gb_s *gb, const uint_fast32_t addr)
+{
+	(void)gb;
+	if (rom_size < sizeof(uint32_t) ||
+		addr > rom_size - sizeof(uint32_t))
+		return UINT32_MAX;
+
+	if (addr <= sizeof(rom_bank0) - sizeof(uint32_t)) {
+		const uint8_t *src = rom_bank0 + addr;
+		if (((uintptr_t)src & 3u) == 0)
+			return *(const uint32_t *)src;
+		return (uint32_t)src[0] |
+			   ((uint32_t)src[1] << 8) |
+			   ((uint32_t)src[2] << 16) |
+			   ((uint32_t)src[3] << 24);
+	}
+	const uint8_t *src = rom + addr;
+	if (((uintptr_t)src & 3u) == 0)
+		return *(const uint32_t *)src;
+	return (uint32_t)src[0] |
+		   ((uint32_t)src[1] << 8) |
+		   ((uint32_t)src[2] << 16) |
+		   ((uint32_t)src[3] << 24);
+}
+
 uint8_t gb_cart_ram_read(struct gb_s *gb, const uint_fast32_t addr)
 {
 	(void)gb;
+	if (addr >= sizeof(ram))
+		return 0xFF;
 	return ram[addr];
 }
 
 void gb_cart_ram_write(struct gb_s *gb, const uint_fast32_t addr,
 					   const uint8_t val)
 {
+	if (addr >= sizeof(ram))
+		return;
 	ram[addr] = val;
 }
 
@@ -350,11 +467,17 @@ void read_cart_ram_file(struct gb_s *gb)
 {
 	char filename[16];
 	uint_fast32_t save_size;
-	UINT br;
+	UINT br = 0;
+	memset(ram, 0xFF, sizeof(ram));
 
 	gb_get_rom_name(gb, filename);
 	save_size = gb_get_save_size(gb);
 	if (save_size > 0) {
+		if (save_size > sizeof(ram)) {
+			printf("E save size exceeds RAM capacity: %lu\n",
+				   (unsigned long)save_size);
+			return;
+		}
 		sd_card_t *pSD = sd_get_by_num(0);
 		FRESULT fr = f_mount(&pSD->fatfs, pSD->pcName, 1);
 		if (FR_OK != fr) {
@@ -363,11 +486,23 @@ void read_cart_ram_file(struct gb_s *gb)
 		}
 		FIL fil;
 		fr = f_open(&fil, filename, FA_READ);
-		if (fr == FR_OK)
-			f_read(&fil, ram, f_size(&fil), &br);
-		else
+		if (fr == FR_OK) {
+			FSIZE_t file_size = f_size(&fil);
+			UINT read_size = file_size < save_size ? (UINT)file_size : (UINT)save_size;
+			if (file_size > save_size)
+				printf("W save file exceeds cartridge RAM; ignoring excess data\n");
+			fr = f_read(&fil, ram, read_size, &br);
+			if (fr != FR_OK)
+				printf("E f_read(%s): %s (%d)\n", filename, FRESULT_str(fr), fr);
+			else if (br != read_size)
+				printf("E short save read for %s: %u/%u bytes\n",
+					   filename, br, read_size);
+			fr = f_close(&fil);
+			if (fr != FR_OK)
+				printf("E f_close(%s): %s (%d)\n", filename, FRESULT_str(fr), fr);
+		} else {
 			printf("E f_open(%s): %s (%d)\n", filename, FRESULT_str(fr), fr);
-		f_close(&fil);
+		}
 		f_unmount(pSD->pcName);
 	}
 	printf("I read_cart_ram_file(%s) DONE\n", filename);
@@ -382,6 +517,11 @@ void write_cart_ram_file(struct gb_s *gb)
 	gb_get_rom_name(gb, filename);
 	save_size = gb_get_save_size(gb);
 	if (save_size > 0) {
+		if (save_size > sizeof(ram)) {
+			printf("E save size exceeds RAM capacity: %lu\n",
+				   (unsigned long)save_size);
+			return;
+		}
 		sd_card_t *pSD = sd_get_by_num(0);
 		FRESULT fr = f_mount(&pSD->fatfs, pSD->pcName, 1);
 		if (FR_OK != fr) {
@@ -390,47 +530,118 @@ void write_cart_ram_file(struct gb_s *gb)
 		}
 		FIL fil;
 		fr = f_open(&fil, filename, FA_CREATE_ALWAYS | FA_WRITE);
-		if (fr == FR_OK)
-			f_write(&fil, ram, save_size, &bw);
-		else
+		if (fr == FR_OK) {
+			fr = f_write(&fil, ram, (UINT)save_size, &bw);
+			if (fr != FR_OK)
+				printf("E f_write(%s): %s (%d)\n", filename, FRESULT_str(fr), fr);
+			else if (bw != save_size)
+				printf("E short save write for %s: %u/%lu bytes\n",
+					   filename, bw, (unsigned long)save_size);
+			fr = f_close(&fil);
+			if (fr != FR_OK)
+				printf("E f_close(%s): %s (%d)\n", filename, FRESULT_str(fr), fr);
+		} else {
 			printf("E f_open(%s): %s (%d)\n", filename, FRESULT_str(fr), fr);
-		f_close(&fil);
+		}
 		f_unmount(pSD->pcName);
 	}
 	printf("I write_cart_ram_file(%s) DONE\n", filename);
 }
 
-void load_cart_rom_file(char *filename)
+static bool is_game_rom(const char *filename)
+{
+	size_t length = strlen(filename);
+	if (length < 3)
+		return false;
+
+	const char *extension = filename + length - 3;
+	if (tolower((unsigned char)extension[0]) == '.' &&
+		tolower((unsigned char)extension[1]) == 'g' &&
+		tolower((unsigned char)extension[2]) == 'b')
+		return true;
+
+	return length >= 4 &&
+		   tolower((unsigned char)filename[length - 4]) == '.' &&
+		   tolower((unsigned char)filename[length - 3]) == 'g' &&
+		   tolower((unsigned char)filename[length - 2]) == 'b' &&
+		   tolower((unsigned char)filename[length - 1]) == 'c';
+}
+
+bool load_cart_rom_file(const char *filename)
 {
 	UINT br;
-	uint8_t buffer[FLASH_SECTOR_SIZE];
+	static uint8_t buffer[FLASH_SECTOR_SIZE];
 	sd_card_t *pSD = sd_get_by_num(0);
 	FRESULT fr = f_mount(&pSD->fatfs, pSD->pcName, 1);
 	if (FR_OK != fr) {
 		printf("E f_mount: %s (%d)\n", FRESULT_str(fr), fr);
-		return;
+		return false;
 	}
+
 	FIL fil;
 	fr = f_open(&fil, filename, FA_READ);
+	bool loaded = false;
 	if (fr == FR_OK) {
-		uint32_t offset = FLASH_TARGET_OFFSET;
-		for (;;) {
-			f_read(&fil, buffer, sizeof buffer, &br);
-			if (br == 0) break;
-			flash_range_erase(offset, FLASH_SECTOR_SIZE);
-			flash_range_program(offset, buffer, FLASH_SECTOR_SIZE);
-			offset += FLASH_SECTOR_SIZE;
+		FSIZE_t remaining = f_size(&fil);
+		if (remaining < 0x150 || remaining > FLASH_ROM_SLOT_SIZE) {
+			printf("E ROM size out of range for flash slot: %lu bytes\n",
+				   (unsigned long)remaining);
+		} else {
+			uint32_t expected_rom_size;
+			UINT requested = remaining < sizeof(buffer) ?
+				(UINT)remaining : sizeof(buffer);
+			fr = f_read(&fil, buffer, requested, &br);
+			if (fr != FR_OK || br != requested) {
+				printf("E ROM header read failed for %s: %s (%d), %u/%u bytes\n",
+					   filename, FRESULT_str(fr), fr, br, requested);
+			} else if (!rom_size_from_code(buffer[0x148], &expected_rom_size) ||
+					   buffer[0x149] > 5 || remaining < expected_rom_size ||
+					   !rom_header_checksum_valid(buffer)) {
+				printf("E invalid or unsupported ROM header in %s\n", filename);
+			} else {
+				uint32_t offset = FLASH_TARGET_OFFSET;
+				rom_size = 0;
+				rom_load_incomplete = true;
+				flash_range_erase(offset, FLASH_SECTOR_SIZE);
+				flash_range_program(offset, buffer, FLASH_SECTOR_SIZE);
+				offset += FLASH_SECTOR_SIZE;
+				remaining -= br;
+
+				while (remaining > 0) {
+					requested = remaining < sizeof(buffer) ?
+						(UINT)remaining : sizeof(buffer);
+					memset(buffer, 0xFF, sizeof(buffer));
+					fr = f_read(&fil, buffer, requested, &br);
+					if (fr != FR_OK || br != requested) {
+						printf("E ROM read failed for %s: %s (%d), %u/%u bytes\n",
+							   filename, FRESULT_str(fr), fr, br, requested);
+						break;
+					}
+					flash_range_erase(offset, FLASH_SECTOR_SIZE);
+					flash_range_program(offset, buffer, FLASH_SECTOR_SIZE);
+					offset += FLASH_SECTOR_SIZE;
+					remaining -= br;
+				}
+				if (remaining == 0) {
+					printf("I load_cart_rom_file(%s) DONE\n", filename);
+					rom_size = expected_rom_size;
+					rom_load_incomplete = false;
+					loaded = true;
+				}
+			}
 		}
-		printf("I load_cart_rom_file(%s) DONE\n", filename);
+		fr = f_close(&fil);
+		if (fr != FR_OK)
+			printf("E f_close(%s): %s (%d)\n", filename, FRESULT_str(fr), fr);
 	} else {
 		printf("E f_open(%s): %s (%d)\n", filename, FRESULT_str(fr), fr);
 	}
-	f_close(&fil);
 	f_unmount(pSD->pcName);
+	return loaded;
 }
 
 /**
- * Scan one page of .gb files and draw rows with filenames on the LCD.
+ * Scan one page of Game Boy ROMs and draw their filenames on the LCD.
  * Returns the number of files found on this page.
  */
 uint16_t rom_file_selector_display_page(char filename[ROMS_PER_PAGE][256],
@@ -451,22 +662,29 @@ uint16_t rom_file_selector_display_page(char filename[ROMS_PER_PAGE][256],
 		strcpy(filename[i], "");
 
 	uint16_t num_file = 0;
-	fr = f_findfirst(&dj, &fno, "", "*.gb");
-
-	if (num_page > 0) {
-		while (num_file < num_page * ROMS_PER_PAGE && fr == FR_OK && fno.fname[0]) {
+	fr = f_opendir(&dj, "");
+	if (fr == FR_OK) {
+		uint32_t skip = (uint32_t)num_page * ROMS_PER_PAGE;
+		while ((fr = f_readdir(&dj, &fno)) == FR_OK && fno.fname[0]) {
+			if ((fno.fattrib & AM_DIR) || !is_game_rom(fno.fname))
+				continue;
+			if (skip > 0) {
+				skip--;
+				continue;
+			}
+			if (num_file >= ROMS_PER_PAGE)
+				break;
+			strncpy(filename[num_file], fno.fname,
+					sizeof(filename[num_file]) - 1);
+			filename[num_file][sizeof(filename[num_file]) - 1] = '\0';
 			num_file++;
-			fr = f_findnext(&dj, &fno);
 		}
+		if (fr != FR_OK)
+			printf("E f_readdir: %s (%d)\n", FRESULT_str(fr), fr);
+		f_closedir(&dj);
+	} else {
+		printf("E f_opendir: %s (%d)\n", FRESULT_str(fr), fr);
 	}
-
-	num_file = 0;
-	while (num_file < ROMS_PER_PAGE && fr == FR_OK && fno.fname[0]) {
-		strcpy(filename[num_file], fno.fname);
-		num_file++;
-		fr = f_findnext(&dj, &fno);
-	}
-	f_closedir(&dj);
 	f_unmount(pSD->pcName);
 
 	// Draw list rows and game names
@@ -480,7 +698,7 @@ uint16_t rom_file_selector_display_page(char filename[ROMS_PER_PAGE][256],
 void rom_file_selector(void)
 {
 	uint16_t num_page = 0;
-	char filename[ROMS_PER_PAGE][256];
+	static char filename[ROMS_PER_PAGE][256];
 	uint16_t num_file;
 
 	num_file = rom_file_selector_display_page(filename, num_page);
@@ -496,8 +714,16 @@ void rom_file_selector(void)
 		bool right  = gpio_get(GPIO_D);
 		bool btn_a  = gpio_get(GPIO_L);
 		bool btn_b  = gpio_get(GPIO_K);
-		(void)gpio_get(GPIO_J);   // select — unused in selector
+		bool btn_select = gpio_get(GPIO_J);
 		bool btn_start = gpio_get(GPIO_I);
+
+		if (!btn_select) {
+			controller_test_menu();
+			num_file = rom_file_selector_display_page(filename, num_page);
+			if (num_file > 0 && selected < num_file)
+				draw_selector_row(selected, filename[selected], true);
+			continue;
+		}
 
 		// I alone: restart last game (ROM already in flash, skip load)
 		if (!btn_start)
@@ -505,8 +731,9 @@ void rom_file_selector(void)
 
 		// L or K: load selected ROM from SD and start
 		if ((!btn_a || !btn_b) && num_file > 0) {
-			load_cart_rom_file(filename[selected]);
-			break;
+			if (load_cart_rom_file(filename[selected]))
+				break;
+			sleep_ms(250);
 		}
 
 		// S: move selection down
@@ -562,22 +789,37 @@ void rom_file_selector(void)
 
 static void core1_lcd_draw_line(const uint_fast8_t line)
 {
-	static uint16_t fb[LCD_WIDTH];
+	static uint8_t linebuf[LCD_WIDTH * 2];
+
+	while (!__atomic_load_n(&lcd_line_busy, __ATOMIC_ACQUIRE))
+		tight_loop_contents();
 
 	if (line >= LCD_HEIGHT) {
-		__atomic_store_n(&lcd_line_busy, 0, __ATOMIC_SEQ_CST);
+		__atomic_store_n(&lcd_line_busy, 0, __ATOMIC_RELEASE);
 		return;
 	}
 
-	for (unsigned x = 0; x < LCD_WIDTH; x++) {
-		fb[x] = palette[(pixels_buffer[x] & LCD_PALETTE_ALL) >> 4]
-		[pixels_buffer[x] & 3];
+	if (cgb_pixels_ready) {
+		for (unsigned x = 0; x < LCD_WIDTH; x++) {
+			const uint16_t colour = cgb_pixels_buffer[x];
+			linebuf[x * 2] = (uint8_t)(colour >> 8);
+			linebuf[x * 2 + 1] = (uint8_t)colour;
+		}
+	} else {
+		for (unsigned x = 0; x < LCD_WIDTH; x++) {
+			const uint8_t pixel = pixels_buffer[x];
+			const uint16_t colour =
+				palette[(pixel & LCD_PALETTE_ALL) >> 4][pixel & 3];
+			linebuf[x * 2] = (uint8_t)(colour >> 8);
+			linebuf[x * 2 + 1] = (uint8_t)colour;
+		}
 	}
 
 	st7735_set_row_window(line);
-	st7735_write_line(fb, LCD_WIDTH);
+	spi_write_blocking(SPI_TFT_PORT, linebuf, sizeof(linebuf));
+	tft_cs_high();
 
-	__atomic_store_n(&lcd_line_busy, 0, __ATOMIC_SEQ_CST);
+	__atomic_store_n(&lcd_line_busy, 0, __ATOMIC_RELEASE);
 }
 
 _Noreturn
@@ -616,15 +858,21 @@ void lcd_draw_line(struct gb_s *gb, const uint8_t pixels[LCD_WIDTH],
 	if (lcd_line == LCD_LINE_SKIP)
 		return;
 
-	while (__atomic_load_n(&lcd_line_busy, __ATOMIC_SEQ_CST))
+	while (__atomic_load_n(&lcd_line_busy, __ATOMIC_ACQUIRE))
 		tight_loop_contents();
 
-	memcpy(pixels_buffer, pixels, LCD_WIDTH);
+	cgb_pixels_ready = gb->cgb.cgbMode != 0;
+	if (cgb_pixels_ready) {
+		for (unsigned x = 0; x < LCD_WIDTH; x++)
+			cgb_pixels_buffer[x] = gb->cgb.fixPalette[pixels[x] & 0x3F];
+	} else {
+		memcpy(pixels_buffer, pixels, LCD_WIDTH);
+	}
 
 	cmd.cmd  = CORE_CMD_LCD_LINE;
 	cmd.data = lcd_line;
 
-	__atomic_store_n(&lcd_line_busy, 1, __ATOMIC_SEQ_CST);
+	__atomic_store_n(&lcd_line_busy, 1, __ATOMIC_RELEASE);
 	multicore_fifo_push_blocking(cmd.full);
 }
 
@@ -696,22 +944,40 @@ int main(void)
 	i2s_config.data_pin         = 9;
 	i2s_config.clock_pin_base   = 10;
 	i2s_volume(&i2s_config, 1);
-	i2s_init(&i2s_config);
+	if (!i2s_init(&i2s_config))
+		panic("I2S DMA buffer allocation failed");
 	putstdio("AUDIO ");
 	#endif
 
 	// -----------------------------------------------------------------------
-	// Main loop — re-enters after J+L resets to ROM selector
+	// Main loop — re-enters after J+I returns to the ROM selector
 	// -----------------------------------------------------------------------
 	while (true)
 	{
+		bool save_on_exit = false;
+
 		#if ENABLE_LCD && ENABLE_SDCARD
 		rom_file_selector();
 		#endif
 
+		if (rom_load_incomplete) {
+			printf("E ROM load was incomplete; select a ROM again\n");
+			goto out;
+		}
+		if (rom_size == 0) {
+			uint32_t detected_rom_size;
+			if (!rom_size_from_code(rom[0x148], &detected_rom_size) ||
+				rom[0x149] > 5) {
+				printf("E no valid supported ROM is present in flash\n");
+				goto out;
+			}
+			rom_size = detected_rom_size;
+		}
+
 		memcpy(rom_bank0, rom, sizeof(rom_bank0));
 
-		ret = gb_init(&gb, &gb_rom_read, &gb_cart_ram_read,
+		ret = gb_init(&gb, &gb_rom_read, &gb_rom_read16, &gb_rom_read32,
+					  &gb_cart_ram_read,
 					  &gb_cart_ram_write, &gb_error, NULL);
 		putstdio("GB ");
 
@@ -750,15 +1016,10 @@ int main(void)
 		putstdio("\n> ");
 		uint_fast32_t frames     = 0;
 		uint64_t      start_time = time_us_64();
-		bool          save_on_exit = false;
 
 		while (1)
 		{
-			gb.gb_frame = 0;
-			do {
-				__gb_step_cpu(&gb);
-				tight_loop_contents();
-			} while (HEDLEY_LIKELY(gb.gb_frame == 0));
+			gb_run_frame_dualfetch(&gb);
 
 			frames++;
 

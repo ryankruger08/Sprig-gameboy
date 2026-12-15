@@ -363,7 +363,7 @@ static void update_noise(int16_t *samples)
 }
 
 /**
- * SDL2 style audio callback function.
+ * Audio buffer generation callback.
  */
 void audio_callback(void *userdata, int16_t *stream, size_t len)
 {

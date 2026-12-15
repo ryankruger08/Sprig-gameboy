@@ -13,6 +13,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <ctype.h>
+#include <hardware/gpio.h>
 
 // ---------------------------------------------------------------------------
 // RP2040 headers
@@ -60,6 +61,12 @@
 // SD card CS — shares SPI0 bus with LCD (LCD CS = GP20, defined in ST7735_TFT.h)
 #define GPIO_SD_CS  21
 #define FLASH_ROM_SLOT_SIZE (1024u * 1024u)
+
+static inline bool button_is_released(const uint32_t gpio_state,
+									  const uint gpio)
+{
+	return ((gpio_state >> gpio) & 1u) != 0;
+}
 
 // LCD dimensions
 #define LCD_WIDTH  160
@@ -158,9 +165,25 @@ static bool          rom_load_incomplete;
 // ---------------------------------------------------------------------------
 static int lcd_line_busy = 0;
 static palette_t palette;
+static uint16_t dmg_spi_palette[64];
 static uint8_t   manual_palette_selected = 0;
 static uint8_t gb_to_lcd_line[GB_LCD_HEIGHT];
 static bool gb_to_lcd_line_ready = false;
+
+static void update_dmg_spi_palette(void)
+{
+	while (__atomic_load_n(&lcd_line_busy, __ATOMIC_ACQUIRE))
+		tight_loop_contents();
+
+	for (unsigned pixel = 0; pixel < 64; pixel++) {
+		unsigned layer = (pixel & LCD_PALETTE_ALL) >> 4;
+		if (layer >= 3)
+			layer = 2;
+		const uint16_t colour = palette[layer][pixel & 3u];
+		dmg_spi_palette[pixel] =
+			(uint16_t)((colour << 8) | (colour >> 8));
+	}
+}
 
 static struct {
 	unsigned a      : 1;
@@ -315,13 +338,14 @@ static void controller_test_menu(void)
 	draw_selector_row(9, "START+SELECT EXIT", false);
 
 	while (true) {
-		bool start = gpio_get(GPIO_I);
-		bool select = gpio_get(GPIO_J);
+		const uint32_t gpio_state = gpio_get_all();
+		bool start = button_is_released(gpio_state, GPIO_I);
+		bool select = button_is_released(gpio_state, GPIO_J);
 		if (!start && !select)
 			break;
 
 		for (size_t i = 0; i < button_count; i++) {
-			bool released = gpio_get(buttons[i].gpio);
+			bool released = button_is_released(gpio_state, buttons[i].gpio);
 			if (released != previous[i]) {
 				draw_selector_row((uint8_t)(i + 1), buttons[i].label,
 								  !released);
@@ -708,14 +732,15 @@ void rom_file_selector(void)
 		draw_selector_row(0, filename[0], true);
 
 	while (true) {
-		bool up     = gpio_get(GPIO_W);
-		bool down   = gpio_get(GPIO_S);
-		bool left   = gpio_get(GPIO_A_BTN);
-		bool right  = gpio_get(GPIO_D);
-		bool btn_a  = gpio_get(GPIO_L);
-		bool btn_b  = gpio_get(GPIO_K);
-		bool btn_select = gpio_get(GPIO_J);
-		bool btn_start = gpio_get(GPIO_I);
+		const uint32_t gpio_state = gpio_get_all();
+		bool up     = button_is_released(gpio_state, GPIO_W);
+		bool down   = button_is_released(gpio_state, GPIO_S);
+		bool left   = button_is_released(gpio_state, GPIO_A_BTN);
+		bool right  = button_is_released(gpio_state, GPIO_D);
+		bool btn_a  = button_is_released(gpio_state, GPIO_L);
+		bool btn_b  = button_is_released(gpio_state, GPIO_K);
+		bool btn_select = button_is_released(gpio_state, GPIO_J);
+		bool btn_start = button_is_released(gpio_state, GPIO_I);
 
 		if (!btn_select) {
 			controller_test_menu();
@@ -789,7 +814,7 @@ void rom_file_selector(void)
 
 static void core1_lcd_draw_line(const uint_fast8_t line)
 {
-	static uint8_t linebuf[LCD_WIDTH * 2];
+	static uint16_t linebuf[LCD_WIDTH];
 
 	while (!__atomic_load_n(&lcd_line_busy, __ATOMIC_ACQUIRE))
 		tight_loop_contents();
@@ -799,24 +824,22 @@ static void core1_lcd_draw_line(const uint_fast8_t line)
 		return;
 	}
 
+	// Swap RGB565 byte order for the little-endian RP2040 SPI stream.
 	if (cgb_pixels_ready) {
 		for (unsigned x = 0; x < LCD_WIDTH; x++) {
 			const uint16_t colour = cgb_pixels_buffer[x];
-			linebuf[x * 2] = (uint8_t)(colour >> 8);
-			linebuf[x * 2 + 1] = (uint8_t)colour;
+			linebuf[x] = (uint16_t)((colour << 8) | (colour >> 8));
 		}
 	} else {
 		for (unsigned x = 0; x < LCD_WIDTH; x++) {
 			const uint8_t pixel = pixels_buffer[x];
-			const uint16_t colour =
-				palette[(pixel & LCD_PALETTE_ALL) >> 4][pixel & 3];
-			linebuf[x * 2] = (uint8_t)(colour >> 8);
-			linebuf[x * 2 + 1] = (uint8_t)colour;
+			linebuf[x] = dmg_spi_palette[pixel & 0x3F];
 		}
 	}
 
 	st7735_set_row_window(line);
-	spi_write_blocking(SPI_TFT_PORT, linebuf, sizeof(linebuf));
+	spi_write_blocking(SPI_TFT_PORT, (const uint8_t *)linebuf,
+					   sizeof(linebuf));
 	tft_cs_high();
 
 	__atomic_store_n(&lcd_line_busy, 0, __ATOMIC_RELEASE);
@@ -990,6 +1013,7 @@ int main(void)
 			char rom_title[16];
 			auto_assign_palette(palette, gb_colour_hash(&gb),
 								gb_get_rom_name(&gb, rom_title));
+			update_dmg_spi_palette();
 		}
 
 		#if ENABLE_LCD
@@ -1043,14 +1067,15 @@ int main(void)
 			// Read current button state
 			// Active-low: gpio_get returns 0 when pressed.
 			// GB joypad_bits: 0 = pressed, 1 = released — matches directly.
-			gb.direct.joypad_bits.up     = gpio_get(GPIO_W);
-			gb.direct.joypad_bits.down   = gpio_get(GPIO_S);
-			gb.direct.joypad_bits.left   = gpio_get(GPIO_A_BTN);
-			gb.direct.joypad_bits.right  = gpio_get(GPIO_D);
-			gb.direct.joypad_bits.a      = gpio_get(GPIO_L);
-			gb.direct.joypad_bits.b      = gpio_get(GPIO_K);
-			gb.direct.joypad_bits.select = gpio_get(GPIO_J);
-			gb.direct.joypad_bits.start  = gpio_get(GPIO_I);
+			const uint32_t gpio_state = gpio_get_all();
+			gb.direct.joypad_bits.up     = button_is_released(gpio_state, GPIO_W);
+			gb.direct.joypad_bits.down   = button_is_released(gpio_state, GPIO_S);
+			gb.direct.joypad_bits.left   = button_is_released(gpio_state, GPIO_A_BTN);
+			gb.direct.joypad_bits.right  = button_is_released(gpio_state, GPIO_D);
+			gb.direct.joypad_bits.a      = button_is_released(gpio_state, GPIO_L);
+			gb.direct.joypad_bits.b      = button_is_released(gpio_state, GPIO_K);
+			gb.direct.joypad_bits.select = button_is_released(gpio_state, GPIO_J);
+			gb.direct.joypad_bits.start  = button_is_released(gpio_state, GPIO_I);
 
 			// Hotkeys: J (SELECT) held + another button
 			if (!gb.direct.joypad_bits.select)
@@ -1068,6 +1093,7 @@ int main(void)
 					if (manual_palette_selected < 12) {
 						manual_palette_selected++;
 						manual_assign_palette(palette, manual_palette_selected);
+						update_dmg_spi_palette();
 					}
 				}
 				// J+A: previous palette
@@ -1075,6 +1101,7 @@ int main(void)
 					if (manual_palette_selected > 0) {
 						manual_palette_selected--;
 						manual_assign_palette(palette, manual_palette_selected);
+						update_dmg_spi_palette();
 					}
 				}
 				// J+I: save and return to ROM selector

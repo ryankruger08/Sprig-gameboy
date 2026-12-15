@@ -24,6 +24,7 @@
 
 #pragma once
 
+#include <stdbool.h>
 #include <stdlib.h>
 #include <string.h>
 #include <hardware/pio.h>
@@ -41,13 +42,14 @@ typedef struct i2s_config
     uint8_t  sm; 
     uint8_t  dma_channel;
     uint16_t dma_trans_count;
-    uint16_t *dma_buf;
+    uint32_t *dma_buf;
     uint8_t volume;
 } i2s_config_t;
 
 
 i2s_config_t i2s_get_default_config(void);
-void i2s_init(i2s_config_t *i2s_config);
+/* Returns false when the DMA buffer cannot be allocated. */
+bool i2s_init(i2s_config_t *i2s_config);
 void i2s_write(const i2s_config_t *i2s_config,const int16_t *samples,const size_t len);
 void i2s_dma_write(i2s_config_t *i2s_config,const int16_t *samples);
 void i2s_volume(i2s_config_t *i2s_config,uint8_t volume);

@@ -18,7 +18,7 @@ add_executable(RP2040_GB
 
 pico_generate_pio_header(RP2040_GB ${CMAKE_CURRENT_LIST_DIR}/ext/i2s/audio_i2s.pio)
 
-target_include_directories(RP2040_GB PRIVATE inc ext/minigb_apu ext/i2s)
+target_include_directories(RP2040_GB PRIVATE inc ext/minigb_apu ext/i2s ext/walnut_cgb)
 
 target_link_libraries(RP2040_GB
         FatFs_SPI

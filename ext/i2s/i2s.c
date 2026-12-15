@@ -48,8 +48,15 @@ i2s_config_t i2s_get_default_config(void) {
  * Initialize the I2S driver. Must be called before calling i2s_write or i2s_dma_write
  * i2s_config: I2S context obtained by i2s_get_default_config()
  */
-void i2s_init(i2s_config_t *i2s_config) {
-    uint8_t func=GPIO_FUNC_PIO0;    // TODO: GPIO_FUNC_PIO0 for pio0 or GPIO_FUNC_PIO1 for pio1
+bool i2s_init(i2s_config_t *i2s_config) {
+    if (i2s_config->dma_trans_count == 0)
+        return false;
+
+    i2s_config->dma_buf = malloc((size_t)i2s_config->dma_trans_count *
+                                 sizeof(*i2s_config->dma_buf));
+    if (i2s_config->dma_buf == NULL)
+        return false;
+
     gpio_set_function(i2s_config->data_pin, GPIO_FUNC_PIO0);
     gpio_set_function(i2s_config->clock_pin_base, GPIO_FUNC_PIO0);
     gpio_set_function(i2s_config->clock_pin_base+1, GPIO_FUNC_PIO0);
@@ -66,9 +73,6 @@ void i2s_init(i2s_config_t *i2s_config) {
     pio_sm_set_clkdiv_int_frac(i2s_config->pio, i2s_config->sm , divider >> 8u, divider & 0xffu);
 
     pio_sm_set_enabled(i2s_config->pio, i2s_config->sm, false);
-
-    /* Allocate memory for the DMA buffer */
-    i2s_config->dma_buf=malloc(i2s_config->dma_trans_count*sizeof(uint32_t));
 
     /* Direct Memory Access setup */
     i2s_config->dma_channel = dma_claim_unused_channel(true);
@@ -87,6 +91,17 @@ void i2s_init(i2s_config_t *i2s_config) {
     );
 
     pio_sm_set_enabled(i2s_config->pio, i2s_config->sm , true);
+    return true;
+}
+
+/**
+ * Pack two interleaved stereo samples for the I2S PIO FIFO.
+ */
+static uint32_t i2s_pack_stereo_sample(const int16_t *samples, uint8_t volume)
+{
+    int16_t left = samples[0] >> volume;
+    int16_t right = samples[1] >> volume;
+    return (uint16_t)left | ((uint32_t)(uint16_t)right << 16);
 }
 
 /**
@@ -99,24 +114,28 @@ void i2s_init(i2s_config_t *i2s_config) {
  */
 void i2s_write(const i2s_config_t *i2s_config,const int16_t *samples,const size_t len) {
     for(size_t i=0;i<len;i++) {
-            pio_sm_put_blocking(i2s_config->pio, i2s_config->sm, (uint32_t)samples[i]);
+            pio_sm_put_blocking(i2s_config->pio, i2s_config->sm,
+                                i2s_pack_stereo_sample(&samples[i * 2],
+                                                      i2s_config->volume));
     }
 }
 
 /**
  * Write samples to DMA buffer and initiate DMA transfer (non blocking)
  * i2s_config: I2S context obtained by i2s_get_default_config()
- *     sample: pointer to an array of dma_trans_count x 32 bits samples
+ *     samples: interleaved stereo int16 samples, two samples per DMA word
  */
 void i2s_dma_write(i2s_config_t *i2s_config,const int16_t *samples) {
     /* Wait the completion of the previous DMA transfer */
     dma_channel_wait_for_finish_blocking(i2s_config->dma_channel);
     /* Copy samples into the DMA buffer */
     if(i2s_config->volume==0) {
-        memcpy(i2s_config->dma_buf,samples,i2s_config->dma_trans_count*sizeof(int32_t));
+        memcpy(i2s_config->dma_buf, samples,
+               (size_t)i2s_config->dma_trans_count * sizeof(*i2s_config->dma_buf));
     } else {
-        for(uint16_t i=0;i<i2s_config->dma_trans_count*2;i++) {
-            i2s_config->dma_buf[i] = samples[i]>>i2s_config->volume;
+        for (uint16_t i = 0; i < i2s_config->dma_trans_count; i++) {
+            i2s_config->dma_buf[i] =
+                i2s_pack_stereo_sample(&samples[i * 2], i2s_config->volume);
         }
     }
     
